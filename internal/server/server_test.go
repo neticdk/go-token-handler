@@ -41,7 +41,7 @@ type harness struct {
 	upstream []upstreamRequest
 }
 
-func newHarness(t *testing.T, mutate func(*Config)) *harness {
+func newHarness(t *testing.T, mutate func(*Config), opts ...Option) *harness {
 	t.Helper()
 	h := &harness{t: t, idp: newFakeIdP(t), sessions: t.TempDir()}
 
@@ -82,7 +82,7 @@ func newHarness(t *testing.T, mutate func(*Config)) *harness {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	handler, err := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), opts...)
 	require.NoError(t, err)
 	h.app.Config.Handler = handler
 

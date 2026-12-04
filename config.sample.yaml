@@ -18,5 +18,15 @@ providers:
     scopes: [profile, email]
 upstreams:
   - path: /api
+    # Names the upstream in metrics; defaults to the path without the slash.
+    name: inventory
     url: http://k8s-inventory-server:8087
     stripPrefix: true
+    # Path templates reported as http.route. Others are reported as /bff/api/*.
+    routes:
+      - /clusters
+      - /clusters/{id}
+      - /clusters/{id}/vulnerabilities
+      - /clusters/{id}/resources/{group}/{version}/{type}
+      - /customers/{id}
+      - /images

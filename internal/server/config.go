@@ -47,9 +47,23 @@ type ProviderConfig struct {
 
 // UpstreamConfig is an API proxied under BasePath + Path.
 type UpstreamConfig struct {
+	// Name identifies the upstream in metrics. Defaults to Path without
+	// its leading slash.
+	Name        string `mapstructure:"name"`
 	Path        string `mapstructure:"path"`
 	URL         string `mapstructure:"url"`
 	StripPrefix bool   `mapstructure:"stripPrefix"`
+	// Routes are path templates below Path, such as "/clusters/{id}",
+	// that become the http.route of a proxied request. A path no route
+	// matches is reported as Path + "/*".
+	Routes []string `mapstructure:"routes"`
+}
+
+func (u UpstreamConfig) name() string {
+	if u.Name != "" {
+		return u.Name
+	}
+	return strings.TrimPrefix(u.Path, "/")
 }
 
 // keys decodes and checks the session keys.
@@ -112,6 +126,11 @@ func (c Config) Validate() error {
 		}
 		if pu, err := url.Parse(u.URL); err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
 			errs = append(errs, fmt.Errorf("upstream url %q must be an absolute http or https URL", u.URL))
+		}
+		for _, t := range u.Routes {
+			if _, err := parseRoute(t); err != nil {
+				errs = append(errs, fmt.Errorf("upstream %s: %w", u.Path, err))
+			}
 		}
 		if u.Path == "/auths" || strings.HasPrefix(u.Path, "/auths/") || u.Path == "/healthz" {
 			errs = append(errs, fmt.Errorf("upstream path %q collides with the handler's own endpoints", u.Path))
