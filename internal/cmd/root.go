@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,9 +14,13 @@ import (
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/neticdk/go-token-handler/internal/server"
+	"github.com/neticdk/go-token-handler/internal/telemetry"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
+
+// telemetryShutdownTimeout bounds the final metrics export at shutdown.
+const telemetryShutdownTimeout = 5 * time.Second
 
 // Execute runs the command and exits non-zero on error.
 func Execute() {
@@ -61,7 +66,19 @@ func newRootCommand() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return server.Run(ctx, cfg, logger)
+
+			mp, shutdown, err := telemetry.Setup(ctx, logger)
+			if err != nil {
+				return err
+			}
+			runErr := server.Run(ctx, cfg, logger, server.WithMeterProvider(mp))
+			// Flush the metrics recorded since the last export.
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), telemetryShutdownTimeout)
+			defer cancel()
+			if err := shutdown(flushCtx); err != nil {
+				logger.Warn("flush metrics", "error", err)
+			}
+			return runErr
 		},
 	}
 

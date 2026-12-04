@@ -97,7 +97,7 @@ func (f *fakeIdP) authorize(code, challenge, nonce string) {
 func (f *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 	id, secret, ok := r.BasicAuth()
 	if !ok || id != f.clientID || secret != f.clientSecret {
-		http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+		oauthError(w, http.StatusUnauthorized, "invalid_client")
 		return
 	}
 	f.mu.Lock()
@@ -111,7 +111,7 @@ func (f *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 		delete(f.codes, r.PostFormValue("code"))
 		sum := sha256.Sum256([]byte(r.PostFormValue("code_verifier")))
 		if !ok || base64.RawURLEncoding.EncodeToString(sum[:]) != pc.challenge {
-			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			oauthError(w, http.StatusBadRequest, "invalid_grant")
 			return
 		}
 		nonce = pc.nonce
@@ -119,7 +119,7 @@ func (f *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		rt := r.PostFormValue("refresh_token")
 		if !f.refreshTokens[rt] {
-			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			oauthError(w, http.StatusBadRequest, "invalid_grant")
 			return
 		}
 		delete(f.refreshTokens, rt) // rotate
@@ -127,7 +127,7 @@ func (f *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 		// Slow enough for concurrent callers to pile up on one refresh.
 		time.Sleep(50 * time.Millisecond)
 	default:
-		http.Error(w, `{"error":"unsupported_grant_type"}`, http.StatusBadRequest)
+		oauthError(w, http.StatusBadRequest, "unsupported_grant_type")
 		return
 	}
 	if f.nonceOverride != "" {
@@ -176,4 +176,11 @@ func (f *fakeIdP) revokedTokens() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.revoked...)
+}
+
+// oauthError answers as a token endpoint does (RFC 6749 section 5.2).
+func oauthError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }

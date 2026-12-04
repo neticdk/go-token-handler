@@ -17,6 +17,8 @@ import (
 	"github.com/gorilla/sessions"
 	"github.com/neticdk/go-token-handler/internal/auth"
 	"github.com/neticdk/go-token-handler/internal/proxy"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/oauth2"
 )
 
@@ -31,9 +33,22 @@ const (
 // corsHeaders are the request headers a trusted cross-origin page may send.
 var corsHeaders = "Accept, Accept-Language, Content-Type, If-Match, If-None-Match, Prefer, X-Request-Id"
 
+// Option changes how New builds the handler.
+type Option func(*options)
+
+type options struct {
+	meterProvider metric.MeterProvider
+}
+
+// WithMeterProvider records the handler's metrics with mp. Without it they
+// go to a no-op provider.
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(o *options) { o.meterProvider = mp }
+}
+
 // Run serves until ctx is cancelled, then shuts down gracefully.
-func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
-	h, err := New(ctx, cfg, logger)
+func Run(ctx context.Context, cfg Config, logger *slog.Logger, opts ...Option) error {
+	h, err := New(ctx, cfg, logger, opts...)
 	if err != nil {
 		return err
 	}
@@ -71,9 +86,13 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 
 // New builds the handler. It discovers each provider, so the providers must
 // be reachable.
-func New(ctx context.Context, cfg Config, logger *slog.Logger) (http.Handler, error) {
+func New(ctx context.Context, cfg Config, logger *slog.Logger, opts ...Option) (http.Handler, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	o := options{meterProvider: noop.NewMeterProvider()}
+	for _, opt := range opts {
+		opt(&o)
 	}
 	hashKey, blockKey, err := cfg.keys()
 	if err != nil {
@@ -99,7 +118,7 @@ func New(ctx context.Context, cfg Config, logger *slog.Logger) (http.Handler, er
 		providers[name] = p
 	}
 
-	a := auth.New(auth.Options{
+	a, err := auth.New(auth.Options{
 		Providers:             providers,
 		Store:                 store,
 		StateStore:            stateStore,
@@ -108,7 +127,11 @@ func New(ctx context.Context, cfg Config, logger *slog.Logger) (http.Handler, er
 		SessionMaxAge:         cfg.SessionMaxAge,
 		PostLogoutRedirectURL: cfg.PostLogoutRedirectURL,
 		Logger:                logger,
+		MeterProvider:         o.meterProvider,
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	a.Register(mux)
@@ -138,6 +161,7 @@ func New(ctx context.Context, cfg Config, logger *slog.Logger) (http.Handler, er
 	h = cop.Handler(h)
 	h = cors(cfg.Origins, h)
 	h = logRequests(logger, h)
+	h = instrument(cfg, o.meterProvider, h)
 	return h, nil
 }
 
@@ -198,35 +222,6 @@ func cors(origins []string, next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
-	})
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// logRequests logs one line per request: method, path, status and time.
-// Query strings and headers are left out, since they can carry secrets.
-func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r)
-		logger.InfoContext(r.Context(), "request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", sw.status,
-			"duration", time.Since(start),
-			"user_agent", r.UserAgent(),
-		)
 	})
 }
 

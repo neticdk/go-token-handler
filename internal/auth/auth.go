@@ -18,6 +18,8 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gorilla/sessions"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/singleflight"
 )
@@ -96,6 +98,9 @@ type Options struct {
 	// http.DefaultClient.
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// MeterProvider records the login and refresh counters. Defaults to a
+	// no-op provider.
+	MeterProvider metric.MeterProvider
 }
 
 // Handler serves the login endpoints and authenticates proxied requests.
@@ -103,17 +108,29 @@ type Handler struct {
 	opts    Options
 	refresh singleflight.Group
 	now     func() time.Time
+	metrics *metrics
 }
 
+// errNoProvider means a session names a provider that is no longer
+// configured.
+var errNoProvider = errors.New("unknown identity provider")
+
 // New returns a Handler.
-func New(opts Options) *Handler {
+func New(opts Options) (*Handler, error) {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = http.DefaultClient
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Handler{opts: opts, now: time.Now}
+	if opts.MeterProvider == nil {
+		opts.MeterProvider = noop.NewMeterProvider()
+	}
+	m, err := newMetrics(opts.MeterProvider)
+	if err != nil {
+		return nil, fmt.Errorf("metrics: %w", err)
+	}
+	return &Handler{opts: opts, now: time.Now, metrics: m}, nil
 }
 
 // Register adds the login endpoints under BasePath + "/auths" to mux.
@@ -154,14 +171,17 @@ type authResource struct {
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	var in authResource
 	if !h.decode(w, r, &in) {
+		h.metrics.login(r.Context(), LoginFailed, "", errInvalidRequest)
 		return
 	}
 	p, ok := h.opts.Providers[in.Idp]
 	if !ok {
+		h.metrics.login(r.Context(), LoginFailed, "", errInvalidRequest)
 		h.fail(w, r, http.StatusBadRequest, "unknown identity provider", nil)
 		return
 	}
 	if !validReturnPath(in.Path) {
+		h.metrics.login(r.Context(), LoginFailed, in.Idp, errInvalidRequest)
 		h.fail(w, r, http.StatusBadRequest, "path must be a local path", nil)
 		return
 	}
@@ -178,10 +198,12 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	s.Options = h.cookieOptions(StateMaxAge)
 	s.Values[keyLogin] = ls
 	if err := s.Save(r, w); err != nil {
+		h.metrics.login(r.Context(), LoginFailed, in.Idp, errInternal)
 		h.fail(w, r, http.StatusInternalServerError, "", fmt.Errorf("save login state: %w", err))
 		return
 	}
 
+	h.metrics.login(r.Context(), LoginStarted, in.Idp, "")
 	h.json(w, http.StatusCreated, authResource{
 		Idp:              in.Idp,
 		Path:             in.Path,
@@ -193,6 +215,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
 	var in authResource
 	if !h.decode(w, r, &in) {
+		h.metrics.login(r.Context(), LoginFailed, "", errInvalidRequest)
 		return
 	}
 	state := r.PathValue("id")
@@ -200,38 +223,45 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
 	s, err := h.opts.StateStore.Get(r, stateCookiePrefix+state)
 	ls, ok := s.Values[keyLogin].(loginState)
 	if err != nil || !ok {
+		h.metrics.login(r.Context(), LoginFailed, "", errUnknownLogin)
 		h.fail(w, r, http.StatusBadRequest, "unknown or expired login", err)
 		return
 	}
 	// The login state is single use, whatever happens next.
 	s.Options = h.cookieOptions(-time.Second)
 	if err := s.Save(r, w); err != nil {
+		h.metrics.login(r.Context(), LoginFailed, "", errInternal)
 		h.fail(w, r, http.StatusInternalServerError, "", fmt.Errorf("remove login state: %w", err))
 		return
 	}
 
 	p, ok := h.opts.Providers[ls.Provider]
 	if !ok {
+		h.metrics.login(r.Context(), LoginFailed, "", errUnknownProvider)
 		h.fail(w, r, http.StatusBadRequest, "unknown identity provider", nil)
 		return
 	}
 	if in.Iss != "" && in.Iss != p.Issuer {
+		h.metrics.login(r.Context(), LoginFailed, ls.Provider, errIssuerMismatch)
 		h.fail(w, r, http.StatusUnauthorized, "authorization response from another issuer", nil)
 		return
 	}
 	ctx := h.ctx(r.Context())
 	tok, err := p.OAuth2.Exchange(ctx, in.Code, oauth2.VerifierOption(ls.Verifier))
 	if err != nil {
+		h.metrics.login(r.Context(), LoginFailed, ls.Provider, errCodeExchange)
 		h.fail(w, r, http.StatusUnauthorized, "code exchange failed", err)
 		return
 	}
 	rawID, _ := tok.Extra("id_token").(string)
 	idt, err := p.Verifier.Verify(ctx, rawID)
 	if err != nil {
+		h.metrics.login(r.Context(), LoginFailed, ls.Provider, errInvalidIDToken)
 		h.fail(w, r, http.StatusUnauthorized, "invalid ID token", err)
 		return
 	}
 	if idt.Nonce != ls.Nonce {
+		h.metrics.login(r.Context(), LoginFailed, ls.Provider, errInvalidIDToken)
 		h.fail(w, r, http.StatusUnauthorized, "invalid ID token", errors.New("nonce mismatch"))
 		return
 	}
@@ -256,10 +286,12 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request) {
 	ns.Options = h.cookieOptions(h.opts.SessionMaxAge)
 	ns.Values[keySession] = ts
 	if err := ns.Save(r, w); err != nil {
+		h.metrics.login(r.Context(), LoginFailed, ls.Provider, errInternal)
 		h.fail(w, r, http.StatusInternalServerError, "", fmt.Errorf("save session: %w", err))
 		return
 	}
 
+	h.metrics.login(r.Context(), LoginCompleted, ls.Provider, "")
 	h.json(w, http.StatusOK, authResource{ID: ts.ID, Idp: ls.Provider, Path: ls.Path})
 }
 
@@ -393,13 +425,18 @@ func (h *Handler) token(r *http.Request, ts tokenSession) (*oauth2.Token, error)
 	}
 	p, ok := h.opts.Providers[ts.Provider]
 	if !ok {
-		return nil, fmt.Errorf("unknown identity provider %q", ts.Provider)
+		err := fmt.Errorf("%w %q", errNoProvider, ts.Provider)
+		h.metrics.refresh(r.Context(), "", err)
+		return nil, err
 	}
 	v, err, _ := h.refresh.Do(ts.ID, func() (any, error) {
 		// Not tied to one request: other requests may be waiting on it.
 		ctx, cancel := context.WithTimeout(h.ctx(context.WithoutCancel(r.Context())), refreshTimeout)
 		defer cancel()
-		return p.OAuth2.TokenSource(ctx, &ts.Token).Token()
+		tok, err := p.OAuth2.TokenSource(ctx, &ts.Token).Token()
+		// Counted once per refresh, however many requests share it.
+		h.metrics.refresh(ctx, ts.Provider, err)
+		return tok, err
 	})
 	if err != nil {
 		return nil, err

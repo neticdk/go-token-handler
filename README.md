@@ -54,6 +54,72 @@ Generate keys with `openssl rand -base64 64` and `openssl rand -base64 32`. Chan
 
 The provider needs a confidential client with the standard flow and PKCE S256, `redirectURL` as a redirect URI, and `postLogoutRedirectURL` as a post-logout redirect URI.
 
+## Metrics
+
+The handler records OpenTelemetry metrics and exports them only when `OTEL_METRICS_EXPORTER` names an exporter. Unset, it records nothing, opens no connections and logs nothing about telemetry.
+
+| Metric | Type | Unit |
+| :--- | :--- | :--- |
+| `http.server.request.duration` | histogram | `s` |
+| `http.server.request.body.size` | histogram | `By` |
+| `http.server.response.body.size` | histogram | `By` |
+| `token_handler.logins` | counter | `{login}` |
+| `token_handler.token.refreshes` | counter | `{refresh}` |
+
+The HTTP metrics come from [otelhttp](https://pkg.go.dev/go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp) and follow the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/): `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `network.protocol.*`, `server.address` and `server.port`. They cover every request, including those refused before routing, such as by the cross-origin check; those have no `http.route`.
+
+No user, session, cluster or customer ID, token, cookie or query string reaches a metric:
+
+- **`http.route`** is the pattern that served the request: `/bff/auths`, `/bff/auths/{id}`, `/bff/healthz`, or an upstream's prefix such as `/bff/api/`. A proxied request is not broken down further; the upstream's own metrics have its routes.
+- **`server.address` and `server.port`** come from `redirectURL`, not from the `Host` header.
+- **`http.request.method`** is `_OTHER` for a method outside the standard ones.
+- **`token_handler.logins`** has `token_handler.login.outcome` (`started`, `completed` or `failed`) and `token_handler.provider`. A failed login's `error.type` is `invalid_request`, `unknown_login`, `issuer_mismatch`, `code_exchange`, `invalid_id_token`, `unknown_provider` or `internal`. `token_handler.provider` is left out when the request named no configured provider.
+- **`token_handler.token.refreshes`** has `token_handler.provider`. A failed refresh's `error.type` is the provider's OAuth 2.0 error code from RFC 6749, such as `invalid_grant` for a session the provider has ended, or `timeout`, `unknown_provider` or `_OTHER`. One refresh shared by concurrent requests counts once.
+
+Traces are not recorded, and the handler reads no trace context from requests.
+
+### Exporting
+
+The standard environment variables configure the export:
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OTEL_METRICS_EXPORTER` | `otlp` or `console` (JSON on stdout). Unset or `none` turns metrics off. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector, such as `http://localhost:4318`. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default, port 4318) or `grpc` (port 4317). `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` wins if set. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between exports. Default `60000`. |
+| `OTEL_SERVICE_NAME` | `service.name`. Default `go-token-handler`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | More resource attributes, such as `deployment.environment.name=prod`. |
+| `OTEL_SDK_DISABLED` | `true` turns metrics off whatever else is set. |
+
+The OTLP exporter also reads the other `OTEL_EXPORTER_OTLP_*` variables, such as headers, TLS and timeout. On shutdown the handler finishes its requests, then exports what it has recorded since the last export.
+
+There is no Prometheus `/metrics` endpoint. Where a Prometheus server should scrape the handler, have the collector expose the metrics.
+
+### On Kubernetes with a collector sidecar
+
+Where the OpenTelemetry Operator injects a collector sidecar, annotate the pod template and point the exporter at the sidecar:
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        sidecar.opentelemetry.io/inject: "true"
+    spec:
+      containers:
+        - name: token-handler
+          env:
+            - name: OTEL_METRICS_EXPORTER
+              value: otlp
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://localhost:4318
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: deployment.environment.name=prod
+```
+
+Use `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` and port 4317 if the sidecar only receives gRPC. Set `OTEL_SERVICE_NAME` when several handlers run for different applications.
+
 ## Development
 
 ```sh
