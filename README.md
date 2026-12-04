@@ -48,7 +48,7 @@ Configuration comes from `config.yaml` in the working directory, the file given 
 | `sessionMaxAge` | `SESSION_MAX_AGE` | Absolute session lifetime. Default `10h`, Keycloak's default SSO session maximum. |
 | `logLevel` | `LOG_LEVEL` | `debug`, `info`, `warn` or `error`. Default `info`. |
 | `providers.<name>` | | `issuer`, `clientID`, `clientSecret`, `scopes`. Names are lowercased. |
-| `upstreams[]` | | `path` (below `basePath`), `url`, and `stripPrefix` to remove the path before forwarding. `name` and `routes` are for [metrics](#metrics). |
+| `upstreams[]` | | `path` (below `basePath`), `url`, and `stripPrefix` to remove the path before forwarding. |
 
 Generate keys with `openssl rand -base64 64` and `openssl rand -base64 32`. Changing either key logs everyone out.
 
@@ -56,45 +56,27 @@ The provider needs a confidential client with the standard flow and PKCE S256, `
 
 ## Metrics
 
-The handler records OpenTelemetry metrics and exports them only when `OTEL_METRICS_EXPORTER` names an exporter. Unset, it records nothing, opens no connections and logs nothing about telemetry. Traces are not recorded.
+The handler records OpenTelemetry metrics and exports them only when `OTEL_METRICS_EXPORTER` names an exporter. Unset, it records nothing, opens no connections and logs nothing about telemetry.
 
-| Metric | Type | Unit | Attributes |
-| :--- | :--- | :--- | :--- |
-| `http.server.request.duration` | histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `token_handler.upstream` for proxied requests, `error.type` for a 5xx status |
-| `http.server.active_requests` | up-down counter | `{request}` | `http.request.method`, `url.scheme` |
-| `token_handler.logins` | counter | `{login}` | `token_handler.login.outcome`, `token_handler.provider`, `error.type` when failed |
-| `token_handler.token.refreshes` | counter | `{refresh}` | `token_handler.provider`, `error.type` when failed |
+| Metric | Type | Unit |
+| :--- | :--- | :--- |
+| `http.server.request.duration` | histogram | `s` |
+| `http.server.request.body.size` | histogram | `By` |
+| `http.server.response.body.size` | histogram | `By` |
+| `token_handler.logins` | counter | `{login}` |
+| `token_handler.token.refreshes` | counter | `{refresh}` |
 
-The HTTP metrics follow the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/), with their histogram buckets. They cover every request, including those refused before routing, such as by the cross-origin check.
+The HTTP metrics come from [otelhttp](https://pkg.go.dev/go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp) and follow the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/): `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `network.protocol.*`, `server.address` and `server.port`. They cover every request, including those refused before routing, such as by the cross-origin check; those have no `http.route`.
 
-Every attribute value comes from the configuration or a fixed list, never from the request, so no user, session, cluster or customer ID, token, cookie or query string reaches a metric:
+No user, session, cluster or customer ID, token, cookie or query string reaches a metric:
 
-- **`http.route`** is a template. The handler's own endpoints are `/bff/auths`, `/bff/auths/{id}` and `/bff/healthz`. A proxied request gets the most specific matching template from its upstream's `routes` (see below), and `<path>/*`, such as `/bff/api/*`, when none matches. A path that matches nothing at all has no `http.route`.
-- **`http.request.method`** is `_OTHER` for a method outside the standard nine.
-- **`token_handler.upstream`** is the upstream's `name`, which defaults to its `path` without the slash.
-- **`token_handler.login.outcome`** is `started`, `completed` or `failed`. A failed login's `error.type` is `invalid_request`, `unknown_login`, `issuer_mismatch`, `code_exchange`, `invalid_id_token`, `unknown_provider` or `internal`. `token_handler.provider` is left out when the request named no configured provider.
-- **A failed refresh's `error.type`** is the provider's OAuth 2.0 error code from RFC 6749, such as `invalid_grant` for a session the provider has ended, or `timeout`, `unknown_provider` or `_OTHER`. One refresh shared by concurrent requests counts once.
+- **`http.route`** is the pattern that served the request: `/bff/auths`, `/bff/auths/{id}`, `/bff/healthz`, or an upstream's prefix such as `/bff/api/`. A proxied request is not broken down further; the upstream's own metrics have its routes.
+- **`server.address` and `server.port`** come from `redirectURL`, not from the `Host` header.
+- **`http.request.method`** is `_OTHER` for a method outside the standard ones.
+- **`token_handler.logins`** has `token_handler.login.outcome` (`started`, `completed` or `failed`) and `token_handler.provider`. A failed login's `error.type` is `invalid_request`, `unknown_login`, `issuer_mismatch`, `code_exchange`, `invalid_id_token`, `unknown_provider` or `internal`. `token_handler.provider` is left out when the request named no configured provider.
+- **`token_handler.token.refreshes`** has `token_handler.provider`. A failed refresh's `error.type` is the provider's OAuth 2.0 error code from RFC 6749, such as `invalid_grant` for a session the provider has ended, or `timeout`, `unknown_provider` or `_OTHER`. One refresh shared by concurrent requests counts once.
 
-### Route templates
-
-List the shapes of an upstream's API below its `path`. `{name}` matches one segment, and a final `{name...}` matches the rest of the path. When several match, the one with a literal segment earliest wins, so `/clusters/search` beats `/clusters/{id}`.
-
-```yaml
-upstreams:
-  - path: /api
-    name: inventory
-    url: http://k8s-inventory-server:8087
-    stripPrefix: true
-    routes:
-      - /clusters
-      - /clusters/{id}
-      - /clusters/{id}/vulnerabilities
-      - /clusters/{id}/resources/{group}/{version}/{type}
-      - /customers/{id}
-      - /images
-```
-
-`/bff/api/clusters/c1/vulnerabilities` is then reported as `/bff/api/clusters/{id}/vulnerabilities`, and `/bff/api/clusters/c1/workloads` as `/bff/api/*`.
+Traces are not recorded, and the handler reads no trace context from requests.
 
 ### Exporting
 

@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -20,8 +23,6 @@ func newMeteredHarness(t *testing.T, extra ...UpstreamConfig) (*harness, *sdkmet
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 	h := newHarness(t, func(c *Config) {
-		c.Upstreams[0].Name = "inventory"
-		c.Upstreams[0].Routes = inventoryRoutes
 		c.Upstreams = append(c.Upstreams, extra...)
 	}, WithMeterProvider(mp))
 	return h, reader
@@ -107,22 +108,22 @@ func TestMetrics(t *testing.T) {
 
 	ms := collect(t, reader)
 
+	// Every request carries the same connection attributes, with the
+	// server named by the configuration, not by the Host header.
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(h.app.URL, "https://"))
+	require.NoError(t, err)
+	conn := ",network.protocol.name=http,network.protocol.version=1.1,server.address=" + host + ",server.port=" + port + ",url.scheme=https"
+
 	durations := histogramCounts(t, ms["http.server.request.duration"])
 	assert.Equal(t, map[string]uint64{
-		"http.request.method=POST,http.response.status_code=201,http.route=/bff/auths,url.scheme=https":                                                             2,
-		"http.request.method=PUT,http.response.status_code=200,http.route=/bff/auths/{id},url.scheme=https":                                                         2,
-		"http.request.method=PUT,http.response.status_code=400,http.route=/bff/auths/{id},url.scheme=https":                                                         1,
-		"http.request.method=GET,http.response.status_code=200,http.route=/bff/api/clusters/{id}/vulnerabilities,token_handler.upstream=inventory,url.scheme=https": 1,
-		"http.request.method=GET,http.response.status_code=200,http.route=/bff/api/*,token_handler.upstream=inventory,url.scheme=https":                             1,
-		"http.request.method=GET,http.response.status_code=401,http.route=/bff/api/customers/{id},token_handler.upstream=inventory,url.scheme=https":                1,
+		"http.request.method=POST,http.response.status_code=201,http.route=/bff/auths" + conn:     2,
+		"http.request.method=PUT,http.response.status_code=200,http.route=/bff/auths/{id}" + conn: 2,
+		"http.request.method=PUT,http.response.status_code=400,http.route=/bff/auths/{id}" + conn: 1,
+		"http.request.method=GET,http.response.status_code=200,http.route=/bff/api/" + conn:       2,
+		"http.request.method=GET,http.response.status_code=401,http.route=/bff/api/" + conn:       1,
 	}, durations)
-
-	active := sumValues(t, ms["http.server.active_requests"])
-	assert.Equal(t, map[string]int64{
-		"http.request.method=GET,url.scheme=https":  0,
-		"http.request.method=POST,url.scheme=https": 0,
-		"http.request.method=PUT,url.scheme=https":  0,
-	}, active, "every request has ended")
+	assert.Contains(t, ms, "http.server.request.body.size")
+	assert.Contains(t, ms, "http.server.response.body.size")
 
 	assert.Equal(t, map[string]int64{
 		"token_handler.login.outcome=started,token_handler.provider=netic":   2,
@@ -155,6 +156,10 @@ func dataPointSets(m metricdata.Metrics) []attribute.Set {
 		for _, dp := range d.DataPoints {
 			out = append(out, dp.Attributes)
 		}
+	case metricdata.Histogram[int64]:
+		for _, dp := range d.DataPoints {
+			out = append(out, dp.Attributes)
+		}
 	case metricdata.Sum[int64]:
 		for _, dp := range d.DataPoints {
 			out = append(out, dp.Attributes)
@@ -163,19 +168,49 @@ func dataPointSets(m metricdata.Metrics) []attribute.Set {
 	return out
 }
 
-func TestServerErrorsHaveErrorType(t *testing.T) {
-	// Nothing listens on port 1, so the proxy answers 502.
-	h, reader := newMeteredHarness(t, UpstreamConfig{Path: "/down", URL: "http://127.0.0.1:1"})
-	h.login()
-	resp := h.do(http.MethodGet, "/bff/down/things/42", nil)
-	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+func TestHostHeaderDoesNotReachMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /bff/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	h := instrument(Config{RedirectURL: "https://inventory.example.com/callback"}, mp, mux)
+
+	for _, host := range []string{"attacker.example:1234", "inventory.example.com", "x"} {
+		r := httptest.NewRequest(http.MethodGet, "/bff/healthz", nil)
+		r.Host = host
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
 
 	durations := histogramCounts(t, collect(t, reader)["http.server.request.duration"])
-	assert.Equal(t, uint64(1), durations["error.type=502,http.request.method=GET,http.response.status_code=502,http.route=/bff/down/*,token_handler.upstream=down,url.scheme=https"], durations)
+	assert.Equal(t, map[string]uint64{
+		"http.request.method=GET,http.response.status_code=204,http.route=/bff/healthz,network.protocol.name=http,network.protocol.version=1.1,server.address=inventory.example.com,server.port=443,url.scheme=http": 3,
+	}, durations)
 }
 
-func TestMethodNormalised(t *testing.T) {
-	assert.Equal(t, "GET", normaliseMethod("GET"))
-	assert.Equal(t, "_OTHER", normaliseMethod("get"))
-	assert.Equal(t, "_OTHER", normaliseMethod("PROPFIND"))
+func TestServerName(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://inventory.example.com/callback": "inventory.example.com:443",
+		"http://localhost/callback":              "localhost:80",
+		"https://inventory.example.com:8443/cb":  "inventory.example.com:8443",
+		"":                                       "",
+	} {
+		assert.Equal(t, want, serverName(in), in)
+	}
+}
+
+func TestRequestLogHasPattern(t *testing.T) {
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /bff/auths/{id}", func(http.ResponseWriter, *http.Request) {})
+	h := logRequests(logger, cors(nil, http.NewCrossOriginProtection().Handler(mux)))
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/bff/auths/abc?code=secret", nil))
+
+	assert.Contains(t, buf.String(), `pattern="GET /bff/auths/{id}"`)
+	assert.Contains(t, buf.String(), "path=/bff/auths/abc ")
+	assert.NotContains(t, buf.String(), "secret")
 }

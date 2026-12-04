@@ -94,14 +94,6 @@ func New(ctx context.Context, cfg Config, logger *slog.Logger, opts ...Option) (
 	for _, opt := range opts {
 		opt(&o)
 	}
-	rt, err := newRouter(cfg)
-	if err != nil {
-		return nil, err
-	}
-	hm, err := newHTTPMetrics(o.meterProvider)
-	if err != nil {
-		return nil, fmt.Errorf("metrics: %w", err)
-	}
 	hashKey, blockKey, err := cfg.keys()
 	if err != nil {
 		return nil, err
@@ -168,7 +160,8 @@ func New(ctx context.Context, cfg Config, logger *slog.Logger, opts ...Option) (
 	var h http.Handler = mux
 	h = cop.Handler(h)
 	h = cors(cfg.Origins, h)
-	h = observe(logger, hm, rt, h)
+	h = logRequests(logger, h)
+	h = instrument(cfg, o.meterProvider, h)
 	return h, nil
 }
 
