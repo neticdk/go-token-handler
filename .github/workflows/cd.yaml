@@ -13,7 +13,7 @@ jobs:
     name: Container Image
     # Builds the image in a job without an OIDC token, then signs SLSA build
     # provenance and a cosign signature for its digest in a separate job.
-    uses: neticdk/shared-github-actions/.github/workflows/container-cd.yaml@65e307271863cd20869184aabb017878358eddae # v1.3.0
+    uses: neticdk/shared-github-actions/.github/workflows/container-cd.yaml@ead543d81f2afee693de647a867f31664c3e1f26 # v1.4.0
     permissions:
       contents: write
       packages: write
