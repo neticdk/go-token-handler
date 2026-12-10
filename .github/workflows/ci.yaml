@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     name: Build and Test
-    uses: neticdk/shared-github-actions/.github/workflows/go-ci.yaml@65e307271863cd20869184aabb017878358eddae # v1.3.0
+    uses: neticdk/shared-github-actions/.github/workflows/go-ci.yaml@ead543d81f2afee693de647a867f31664c3e1f26 # v1.4.0
     permissions:
       contents: read
       actions: read
