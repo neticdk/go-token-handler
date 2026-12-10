@@ -2,7 +2,7 @@ module github.com/neticdk/go-token-handler
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
